@@ -124,6 +124,14 @@ module.exports.default = 42
 exports.abbreviatedForm = {}
 ```
 
+- ES modules in the vault can import other modules using `import` and `export ... from`. Relative specifiers may omit the file extension. Circular imports are not supported, and imported bindings are not live.
+
+```TypeScript
+import { eat } from "./module" // `module.ts`, `module.mts`, `module.js`, `module.mjs`, or any of them followed by `.md`
+import { Notice } from "obsidian"
+export * from "../another module.js"
+```
+
 - To create a startup module, export a function (supports async) to run at startup using `export default` or assigning to `module.exports` and add the module to plugin settings:
 
 ```JavaScript

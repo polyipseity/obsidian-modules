@@ -477,13 +477,41 @@ export class RelativePathResolve
   implements Resolve
 {
   protected override resolvePath(id: string, context: Context): string | null {
-    return parsePath(`${context.cwds[context.cwds.length - 1] ?? ""}/${id}`);
+    const { cache } = this,
+      paths = relativePaths(id, context.cwds[context.cwds.length - 1] ?? "");
+    return paths.find((path) => cache.get(path)) ?? paths[0];
   }
 
-  protected override aresolvePath(
+  protected override async aresolvePath(
     ...args: Parameters<typeof this.resolvePath>
-  ): AsyncOrSync<ReturnType<typeof this.resolvePath>> {
-    return this.resolvePath(...args);
+  ): Promise<ReturnType<typeof this.resolvePath>> {
+    const {
+        cache,
+        context: {
+          app: {
+            vault: { adapter },
+          },
+        },
+      } = this,
+      [id, context] = args,
+      paths = relativePaths(id, context.cwds[context.cwds.length - 1] ?? ""),
+      cached = paths.find((path) => cache.get(path));
+    if (cached !== void 0) {
+      return cached;
+    }
+    if (paths.length > 1) {
+      // Files in hidden folders are not in the cache
+      for (const path of paths) {
+        try {
+          if ((await adapter.stat(path))?.type === "file") {
+            return path;
+          }
+        } catch (error) {
+          /* @__PURE__ */ self.console.debug(error);
+        }
+      }
+    }
+    return paths[0];
   }
 }
 
@@ -568,6 +596,34 @@ export class WikilinkResolve extends AbstractFileResolve implements Resolve {
       });
     });
   }
+}
+
+/**
+ * Lists the paths a relative specifier may refer to, in decreasing priority.
+ *
+ * Like in TypeScript, the extension may be omitted, and a JavaScript extension
+ * may refer to a TypeScript file.
+ *
+ * @param id module specifier
+ * @param cwd current working directory
+ * @returns paths, the first one being the exact path
+ */
+export function relativePaths(
+  id: string,
+  cwd: string,
+): readonly [string, ...string[]] {
+  const path = parsePath(`${cwd}/${id}`);
+  if (!/^\.{1,2}\//u.test(id)) {
+    return [path];
+  }
+  const extensions = ["ts", "mts", "js", "mjs"];
+  return [
+    path,
+    ...(/\.m?js$/u.test(path) ? [`${path.slice(0, -"js".length)}ts`] : []),
+    ...[...extensions, ...extensions.map((ext) => `${ext}.md`)].map(
+      (ext) => `${path}.${ext}`,
+    ),
+  ];
 }
 
 function parsePath(path: string): string {

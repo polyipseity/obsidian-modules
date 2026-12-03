@@ -3,6 +3,7 @@ import { type Options, parse, parseExpressionAt } from "acorn";
 import { simple } from "acorn-walk";
 import { generate } from "astring";
 import { worker } from "workerpool";
+import { rewriteImports } from "./require/imports.js";
 import { normalizeURL } from "./utils.js";
 
 const obsidian = new Proxy<Record<string | number | symbol, unknown>>(
@@ -28,7 +29,7 @@ require = function fn(
 } as typeof window.require;
 const library = import("@polyipseity/obsidian-plugin-library");
 
-worker({ attachSourceMap, parseAndRewriteRequire, tsc }, {});
+worker({ attachSourceMap, parseAndRewriteRequire, rewriteImports, tsc }, {});
 
 export async function attachSourceMap(
   input: attachSourceMap.Input,
