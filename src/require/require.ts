@@ -27,6 +27,7 @@ import type {
 } from "obsidian-modules";
 import { PRECOMPILE_SYNC_PREFIX } from "../magic.js";
 import type { ModulesPlugin } from "../main.js";
+import { normalizeURL } from "../utils.js";
 import type { attachSourceMap } from "../worker.js";
 import {
   patchContextForDataview,
@@ -34,6 +35,14 @@ import {
   patchContextForPreview,
   patchContextForTemplater,
 } from "./context.js";
+import {
+  IMPORT_SCOPES,
+  type ImportScope,
+  importPrefix,
+  isURLSpecifier,
+  type rewriteImports,
+  toNamespace,
+} from "./imports.js";
 import {
   AbstractFileResolve,
   CompositeResolve,
@@ -219,6 +228,359 @@ function createRequire(
       cwds.pop();
     });
   }
+  const importScopes = new Map<string, ImportScope>(),
+    // Maps a module being loaded to the static dependency it is waiting for
+    waiting = new Map<string, string>();
+  let lastImportScope = 0;
+
+  /**
+   * Imports a dependency of a module.
+   *
+   * The dependency is resolved against its importer instead of the ambient
+   * context, which may have changed since the importer started to load.
+   */
+  async function importDependency(
+    importer: Resolved,
+    id: string,
+    opts: ImportOptions | undefined,
+    isStatic: boolean,
+  ): Promise<unknown> {
+    const context = {
+        cwds: [importer.cwd ?? null],
+        parents: [importer.id],
+      } satisfies Context,
+      rd = await ret.resolve.aresolve(id, context),
+      load = async (): Promise<unknown> => {
+        depends(ret, rd?.id ?? id, context);
+        return importResolved(resolve0(ret, rd?.id ?? id, rd), {
+          commonJSInterop: opts?.commonJSInterop,
+        });
+      };
+    if (!isStatic || !rd) {
+      return load();
+    }
+    for (
+      let cur: string | undefined = rd.id;
+      cur !== void 0;
+      cur = waiting.get(cur)
+    ) {
+      if (cur === importer.id) {
+        throw new Error(
+          ctx.language.value.t("errors.circular-import", {
+            id: rd.id,
+            interpolation: { escapeValue: false },
+          }),
+        );
+      }
+    }
+    waiting.set(importer.id, rd.id);
+    try {
+      return await load();
+    } finally {
+      waiting.delete(importer.id);
+    }
+  }
+
+  /**
+   * Loads the static dependencies of a module and rewrites its code to use them.
+   */
+  async function linkImports(
+    cleanup: Functions,
+    rd: Resolved,
+    opts: ImportOptions | undefined,
+    reserved: readonly string[],
+  ): Promise<readonly [prefix: string, code: string]> {
+    const { code } = rd;
+    if (normalizeURL(rd.id) !== null) {
+      return ["", code];
+    }
+    const rewritten = await (
+      await ctx.workerPool
+    ).exec<typeof rewriteImports>("rewriteImports", [code]);
+    if (!rewritten.rewritten) {
+      return ["", code];
+    }
+    const defaults: unknown[] = [],
+      namespaces: object[] = [];
+    // One by one to keep the evaluation order
+    for (const specifier of rewritten.specifiers) {
+      const [namespace, default0] = toNamespace(
+        await importDependency(rd, specifier, opts, true),
+      );
+      defaults.push(default0);
+      namespaces.push(namespace);
+    }
+    const scopeID = String(lastImportScope++);
+    importScopes.set(scopeID, {
+      defaults,
+      async dynamic(specifier) {
+        const specifier2 = String(specifier);
+        if (!isURLSpecifier(specifier2)) {
+          return importDependency(rd, specifier2, opts, false);
+        }
+        // eslint-disable-next-line no-unsanitized/method -- same as the `import()` written in the module
+        const ret2: unknown = await import(specifier2);
+        return ret2;
+      },
+      namespaces,
+    });
+    cleanup.push(() => {
+      importScopes.delete(scopeID);
+    });
+    return [
+      importPrefix(
+        rewritten,
+        `self[${escJSStr(ctx.settings.value.requireName)}][${escJSStr(
+          IMPORT_SCOPES,
+        )}].get(${escJSStr(scopeID)})`,
+        namespaces,
+        reserved,
+      ),
+      rewritten.code,
+    ];
+  }
+
+  async function importResolved(
+    [rd, cache]: readonly [Resolved, ModuleCache],
+    opts: ImportOptions | undefined,
+  ): Promise<unknown> {
+    const cleanup = new Functions({ async: false, settled: true });
+    try {
+      const { id, value } = rd,
+        key =
+          (opts?.commonJSInterop ?? true) ? "esModuleWithCommonJS" : "esModule";
+      if (key in cache) {
+        return cache[key];
+      }
+      if ("value" in rd) {
+        cache0(cache, key, () => value);
+        return value;
+      }
+      const aloader = promisePromise<unknown>();
+      cache0(cache, key, async () => (await aloader).promise);
+      const loader = await aloader;
+      loader.resolve(
+        (async (): Promise<unknown> => {
+          const interop = key === "esModuleWithCommonJS",
+            interopPrefix = interop
+              ? [
+                  'export let module={exports:Object.defineProperty({},Symbol.toStringTag,{configurable:!0,enumerable:!1,value:"Module",writable:!0})}',
+                  "let{exports}=module",
+                  'let{process}=self;process??={env:{NODE_DEV:"production"}}',
+                  `let{app}=self[${escJSStr(ctx.settings.value.requireName)}]`,
+                  "",
+                ].join(";")
+              : "",
+            [importsPrefix, code] = await linkImports(
+              cleanup,
+              rd,
+              opts,
+              interop ? ["module"] : [],
+            ),
+            url = URL.createObjectURL(
+              new Blob(
+                [
+                  await (
+                    await ctx.workerPool
+                  ).exec<typeof attachSourceMap>("attachSourceMap", [
+                    {
+                      code,
+                      id,
+                      prefix: `${interopPrefix}${importsPrefix}`,
+                      sourceRoot,
+                      type: "module",
+                    },
+                  ]),
+                ],
+                { type: "text/javascript" },
+              ),
+            );
+          cleanup.push(() => {
+            URL.revokeObjectURL(url);
+          });
+          const { importTimeout } = ctx.settings.value;
+          preload(cleanup, rd, ret.context);
+          let ret2: unknown = await Promise.race([
+            // eslint-disable-next-line no-unsanitized/method -- blob: URL from in-code compilation, not user input; dynamic import is inherent to the require feature
+            import(url),
+            ...(importTimeout === 0
+              ? []
+              : [
+                  (async (): Promise<never> => {
+                    await sleep2(self0, importTimeout);
+                    throw new Error(
+                      ctx.language.value.t("errors.timeout-loading-module", {
+                        id,
+                        interpolation: { escapeValue: false },
+                      }),
+                    );
+                  })(),
+                ]),
+          ]);
+          if (interop) {
+            const mod = isPrimitive(ret2)
+                ? Object.assign({}, ret2 ?? {})
+                : ret2,
+              { exports: exports0 } = launderUnchecked<AnyObject>(
+                launderUnchecked<AnyObject>(mod)["module"],
+              ),
+              exports = isPrimitive(exports0)
+                ? Object.assign({}, exports0 ?? {})
+                : exports0,
+              functions = new Map();
+            if (!isPrimitive(exports)) {
+              Reflect.defineProperty(exports, Symbol.toStringTag, {
+                configurable: false,
+                enumerable: false,
+                value: "Module",
+                writable: false,
+              });
+            }
+            ret2 = new Proxy(exports, {
+              defineProperty(target, property, attributes): boolean {
+                if (
+                  !(attributes.configurable ?? true) &&
+                  !Reflect.defineProperty(target, property, attributes)
+                ) {
+                  return false;
+                }
+                return Reflect.defineProperty(mod, property, attributes);
+              },
+              deleteProperty(target, property): boolean {
+                const own = Reflect.getOwnPropertyDescriptor(target, property);
+                if (
+                  !(own?.configurable ?? true) &&
+                  !Reflect.deleteProperty(target, property)
+                ) {
+                  return false;
+                }
+                return Reflect.deleteProperty(mod, property);
+              },
+              get(target, property, receiver): unknown {
+                const own = Reflect.getOwnPropertyDescriptor(target, property);
+                if (
+                  Reflect.has(target, property) ||
+                  (!(own?.configurable ?? true) &&
+                    (!(own?.writable ?? true) || (own?.set && !own.get)))
+                ) {
+                  return Reflect.get(target, property, receiver);
+                }
+                const ret3: unknown = Reflect.get(
+                  mod,
+                  property,
+                  receiver === target ? mod : receiver,
+                );
+                if (typeof ret3 === "function") {
+                  const ret4 = ret3;
+
+                  return (
+                    functions.get(ret3) ??
+                    (() => {
+                      function fn(
+                        this: unknown,
+                        ...args: readonly unknown[]
+                      ): unknown {
+                        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- runtime guard: undefined when invoked without new; native TS mis-types new.target
+                        if (new.target) {
+                          return Reflect.construct(
+                            ret4,
+                            args,
+                            new.target === fn ? ret4 : new.target,
+                          );
+                        }
+                        return Reflect.apply(
+                          ret4,
+                          this === ret2 ? mod : this,
+                          args,
+                        );
+                      }
+                      functions.set(ret3, fn);
+                      return fn;
+                    })()
+                  );
+                }
+                return ret3;
+              },
+              getOwnPropertyDescriptor(
+                target,
+                property,
+              ): PropertyDescriptor | undefined {
+                let ret3 = Reflect.getOwnPropertyDescriptor(mod, property);
+                if (
+                  ret3 &&
+                  !(ret3.configurable ?? true) &&
+                  !Reflect.defineProperty(target, property, ret3)
+                ) {
+                  ret3 = void 0;
+                }
+                return (
+                  ret3 ?? Reflect.getOwnPropertyDescriptor(target, property)
+                );
+              },
+              getPrototypeOf(_target): object | null {
+                return Reflect.getPrototypeOf(mod);
+              },
+              has(target, property): boolean {
+                return (Reflect.getOwnPropertyDescriptor(target, property)
+                  ?.configurable ?? true)
+                  ? Reflect.has(mod, property) || Reflect.has(target, property)
+                  : Reflect.has(target, property);
+              },
+              isExtensible(target): boolean {
+                return Reflect.isExtensible(target);
+              },
+              ownKeys(target): ArrayLike<string | symbol> {
+                return [
+                  ...new Set(
+                    [
+                      Reflect.ownKeys(target),
+                      Reflect.ownKeys(mod),
+                      Reflect.ownKeys(target).filter(
+                        (key2) =>
+                          !(
+                            Reflect.getOwnPropertyDescriptor(target, key2)
+                              ?.configurable ?? true
+                          ),
+                      ),
+                    ].flat(),
+                  ),
+                ];
+              },
+              preventExtensions(target): boolean {
+                return Reflect.preventExtensions(target);
+              },
+              set(target, property, newValue, receiver): boolean {
+                const own = Reflect.getOwnPropertyDescriptor(target, property);
+                if (
+                  !(own?.configurable ?? true) &&
+                  (!(own?.writable ?? true) || (own?.get && !own.set)) &&
+                  !Reflect.set(target, property, newValue, receiver)
+                ) {
+                  return false;
+                }
+                return Reflect.set(
+                  mod,
+                  property,
+                  newValue,
+                  receiver === target ? mod : receiver,
+                );
+              },
+              setPrototypeOf(_0, proto): boolean {
+                return Reflect.setPrototypeOf(mod, proto);
+              },
+            } satisfies Required<
+              Omit<ProxyHandler<typeof exports>, "apply" | "construct">
+            >);
+          }
+          return ret2;
+        })(),
+      );
+      return await loader.promise;
+    } finally {
+      cleanup.call();
+    }
+  }
+
   const ret: Require = Object.assign(
     (id0: string, opts?: RequireOptions) => {
       const cleanup = new Functions({ async: false, settled: true });
@@ -319,6 +681,7 @@ function createRequire(
       }
     },
     {
+      [IMPORT_SCOPES]: importScopes,
       [REQUIRE_TAG]: true,
       aliased: new Map(),
       aliases: new Map(),
@@ -343,252 +706,10 @@ function createRequire(
             });
           }
           depends(ret, id0, context);
-          const [rd, cache] = resolve0(
-              ret,
-              id0,
-              await resolve1.aresolve(id0, context),
-            ),
-            { code, id, value } = rd,
-            key =
-              (opts?.commonJSInterop ?? true)
-                ? "esModuleWithCommonJS"
-                : "esModule";
-          if (key in cache) {
-            return cache[key];
-          }
-          if ("value" in rd) {
-            cache0(cache, key, () => value);
-            return value;
-          }
-          const aloader = promisePromise<unknown>();
-          cache0(cache, key, async () => (await aloader).promise);
-          const loader = await aloader;
-          loader.resolve(
-            (async (): Promise<unknown> => {
-              const prefix =
-                  key === "esModuleWithCommonJS"
-                    ? [
-                        'export let module={exports:Object.defineProperty({},Symbol.toStringTag,{configurable:!0,enumerable:!1,value:"Module",writable:!0})}',
-                        "let{exports}=module",
-                        'let{process}=self;process??={env:{NODE_DEV:"production"}}',
-                        `let{app}=self[${escJSStr(
-                          ctx.settings.value.requireName,
-                        )}]`,
-                        "",
-                      ].join(";")
-                    : "",
-                url = URL.createObjectURL(
-                  new Blob(
-                    [
-                      await (
-                        await ctx.workerPool
-                      ).exec<typeof attachSourceMap>("attachSourceMap", [
-                        {
-                          code,
-                          id,
-                          prefix,
-                          sourceRoot,
-                          type: "module",
-                        },
-                      ]),
-                    ],
-                    { type: "text/javascript" },
-                  ),
-                );
-              cleanup.push(() => {
-                URL.revokeObjectURL(url);
-              });
-              const { importTimeout } = ctx.settings.value;
-              preload(cleanup, rd, context);
-              let ret2: unknown = await Promise.race([
-                // eslint-disable-next-line no-unsanitized/method -- blob: URL from in-code compilation, not user input; dynamic import is inherent to the require feature
-                import(url),
-                ...(importTimeout === 0
-                  ? []
-                  : [
-                      (async (): Promise<never> => {
-                        await sleep2(self0, importTimeout);
-                        throw new Error(
-                          ctx.language.value.t(
-                            "errors.timeout-loading-module",
-                            {
-                              id,
-                              interpolation: { escapeValue: false },
-                            },
-                          ),
-                        );
-                      })(),
-                    ]),
-              ]);
-              if (key === "esModuleWithCommonJS") {
-                const mod = isPrimitive(ret2)
-                    ? Object.assign({}, ret2 ?? {})
-                    : ret2,
-                  { exports: exports0 } = launderUnchecked<AnyObject>(
-                    launderUnchecked<AnyObject>(mod)["module"],
-                  ),
-                  exports = isPrimitive(exports0)
-                    ? Object.assign({}, exports0 ?? {})
-                    : exports0,
-                  functions = new Map();
-                if (!isPrimitive(exports)) {
-                  Reflect.defineProperty(exports, Symbol.toStringTag, {
-                    configurable: false,
-                    enumerable: false,
-                    value: "Module",
-                    writable: false,
-                  });
-                }
-                ret2 = new Proxy(exports, {
-                  defineProperty(target, property, attributes): boolean {
-                    if (
-                      !(attributes.configurable ?? true) &&
-                      !Reflect.defineProperty(target, property, attributes)
-                    ) {
-                      return false;
-                    }
-                    return Reflect.defineProperty(mod, property, attributes);
-                  },
-                  deleteProperty(target, property): boolean {
-                    const own = Reflect.getOwnPropertyDescriptor(
-                      target,
-                      property,
-                    );
-                    if (
-                      !(own?.configurable ?? true) &&
-                      !Reflect.deleteProperty(target, property)
-                    ) {
-                      return false;
-                    }
-                    return Reflect.deleteProperty(mod, property);
-                  },
-                  get(target, property, receiver): unknown {
-                    const own = Reflect.getOwnPropertyDescriptor(
-                      target,
-                      property,
-                    );
-                    if (
-                      Reflect.has(target, property) ||
-                      (!(own?.configurable ?? true) &&
-                        (!(own?.writable ?? true) || (own?.set && !own.get)))
-                    ) {
-                      return Reflect.get(target, property, receiver);
-                    }
-                    const ret3: unknown = Reflect.get(
-                      mod,
-                      property,
-                      receiver === target ? mod : receiver,
-                    );
-                    if (typeof ret3 === "function") {
-                      const ret4 = ret3;
-
-                      return (
-                        functions.get(ret3) ??
-                        (() => {
-                          function fn(
-                            this: unknown,
-                            ...args: readonly unknown[]
-                          ): unknown {
-                            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- runtime guard: undefined when invoked without new; native TS mis-types new.target
-                            if (new.target) {
-                              return Reflect.construct(
-                                ret4,
-                                args,
-                                new.target === fn ? ret4 : new.target,
-                              );
-                            }
-                            return Reflect.apply(
-                              ret4,
-                              this === ret2 ? mod : this,
-                              args,
-                            );
-                          }
-                          functions.set(ret3, fn);
-                          return fn;
-                        })()
-                      );
-                    }
-                    return ret3;
-                  },
-                  getOwnPropertyDescriptor(
-                    target,
-                    property,
-                  ): PropertyDescriptor | undefined {
-                    let ret3 = Reflect.getOwnPropertyDescriptor(mod, property);
-                    if (
-                      ret3 &&
-                      !(ret3.configurable ?? true) &&
-                      !Reflect.defineProperty(target, property, ret3)
-                    ) {
-                      ret3 = void 0;
-                    }
-                    return (
-                      ret3 ?? Reflect.getOwnPropertyDescriptor(target, property)
-                    );
-                  },
-                  getPrototypeOf(_target): object | null {
-                    return Reflect.getPrototypeOf(mod);
-                  },
-                  has(target, property): boolean {
-                    return (Reflect.getOwnPropertyDescriptor(target, property)
-                      ?.configurable ?? true)
-                      ? Reflect.has(mod, property) ||
-                          Reflect.has(target, property)
-                      : Reflect.has(target, property);
-                  },
-                  isExtensible(target): boolean {
-                    return Reflect.isExtensible(target);
-                  },
-                  ownKeys(target): ArrayLike<string | symbol> {
-                    return [
-                      ...new Set(
-                        [
-                          Reflect.ownKeys(target),
-                          Reflect.ownKeys(mod),
-                          Reflect.ownKeys(target).filter(
-                            (key2) =>
-                              !(
-                                Reflect.getOwnPropertyDescriptor(target, key2)
-                                  ?.configurable ?? true
-                              ),
-                          ),
-                        ].flat(),
-                      ),
-                    ];
-                  },
-                  preventExtensions(target): boolean {
-                    return Reflect.preventExtensions(target);
-                  },
-                  set(target, property, newValue, receiver): boolean {
-                    const own = Reflect.getOwnPropertyDescriptor(
-                      target,
-                      property,
-                    );
-                    if (
-                      !(own?.configurable ?? true) &&
-                      (!(own?.writable ?? true) || (own?.get && !own.set)) &&
-                      !Reflect.set(target, property, newValue, receiver)
-                    ) {
-                      return false;
-                    }
-                    return Reflect.set(
-                      mod,
-                      property,
-                      newValue,
-                      receiver === target ? mod : receiver,
-                    );
-                  },
-                  setPrototypeOf(_0, proto): boolean {
-                    return Reflect.setPrototypeOf(mod, proto);
-                  },
-                } satisfies Required<
-                  Omit<ProxyHandler<typeof exports>, "apply" | "construct">
-                >);
-              }
-              return ret2;
-            })(),
+          return await importResolved(
+            resolve0(ret, id0, await resolve1.aresolve(id0, context)),
+            opts,
           );
-          return await loader.promise;
         } finally {
           cleanup.call();
         }

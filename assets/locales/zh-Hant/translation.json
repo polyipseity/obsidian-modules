@@ -7,6 +7,7 @@
     "reload-startup-modules": "重新載入$t(generic.startup-module)"
   },
   "errors": {
+    "circular-import": "$t(generic.module)循環匯入：{{id}}",
     "could-not-resolve-module": "無法解析$t(generic.module)：{{id}}",
     "error-loading-module": "載入$t(generic.module)時出錯：{{id}}",
     "no-functions-exported": "沒有導出函數",
